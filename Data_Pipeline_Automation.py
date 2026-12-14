@@ -137,7 +137,20 @@ def _publish(sheet, ws, df):
     try:
         sheet.batch_update({"requests": [{"updateSheetProperties": {
             "properties": {"sheetId": stage.id, "hidden": True}, "fields": "hidden"}}]})
-        set_with_dataframe(stage, df, include_index=False, include_column_header=True)
+        if ws.title == MCQ_TAB:
+            chunk_rows = 5000
+            for start in range(0, len(df), chunk_rows):
+                end = min(start + chunk_rows, len(df))
+                set_with_dataframe(
+                    stage, df.iloc[start:end], row=start + (2 if start else 1),
+                    include_index=False, include_column_header=(start == 0),
+                )
+                if end == len(df) or end % 50000 == 0:
+                    print(f"Staged {end}/{len(df)} rows for {ws.title}")
+                if end < len(df):
+                    time.sleep(1.1)
+        else:
+            set_with_dataframe(stage, df, include_index=False, include_column_header=True)
         if stage.row_values(1) != list(map(str, df.columns)):
             raise ValueError(f"Staging header mismatch on {ws.title}")
         ops = []
