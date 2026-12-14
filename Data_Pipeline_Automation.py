@@ -57,7 +57,7 @@ _CARD_CACHE = {}
 _FAILED_CARDS = set()
 
 
-def mb_post(card_url, retry_count=0, max_tries=4):
+def mb_post(card_url, max_tries=2):
     """Share one bounded retry budget per URL across this process."""
     if card_url in _FAILED_CARDS:
         raise RuntimeError(f"Card previously failed this run: {card_url}")
@@ -80,7 +80,7 @@ def _fetch(card_url, max_tries):
     for attempt in range(1, max_tries + 1):
         try:
             t0 = time.time()
-            r = requests.post(card_url, headers=METABASE_HEADERS, timeout=(30, 600))
+            r = requests.post(card_url, headers=METABASE_HEADERS, timeout=(15, 300))
             if r.status_code in (429, 500, 502, 503, 504):
                 raise requests.exceptions.HTTPError(f"HTTP {r.status_code}", response=r)
             r.raise_for_status()
@@ -111,13 +111,14 @@ def _fetch(card_url, max_tries):
             return r
         except retryable + (requests.exceptions.HTTPError,) as e:
             response = getattr(e, "response", None)
-            if response is not None and response.status_code not in (429, 500, 502, 503, 504):
+            print(f"Failed {card_url} attempt {attempt} in {time.time()-t0:.2f}s: {e}", flush=True)
+            # A gateway timeout can leave the original query running upstream.
+            if response is not None and response.status_code not in (429, 500, 502, 503):
                 raise
-            print(f"Failed {card_url} attempt {attempt} in {time.time()-t0:.2f}s: {e}")
             if attempt == max_tries:
                 print(f"❌ Request failed for {card_url} after {max_tries} attempts: {e}")
                 raise
-            wait = 30 * attempt
+            wait = 10 * attempt
             print(f"⏳ Attempt {attempt}/{max_tries} failed for {card_url}: {e.__class__.__name__}: {str(e)[:150]} — retrying in {wait}s")
             time.sleep(wait)
         except requests.exceptions.RequestException as e:
