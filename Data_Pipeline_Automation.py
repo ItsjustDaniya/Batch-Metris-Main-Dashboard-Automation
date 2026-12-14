@@ -52,16 +52,26 @@ SHEET_MCQ             = '1OlOtzHe6fhiaMst4UAlI8aSdl9xwJCoLzPv060qJm4A'
 MCQ_TAB               = 'Assessments'
 
 # -------------------- UTILITIES --------------------
-def mb_post(card_url, retry_count=0, max_tries=4):
-    """POST to a Metabase card's /query/json with a long read timeout and retries.
+_CARD_CACHE = {}
 
-    Heavy cards (8646 attendance, 9192 instructor rating) can take several
-    minutes to export while the pipeline is hitting Metabase with other cards.
-    The old 120s timeout + single attempt meant those tasks silently skipped
-    writing their sheets (Lecture Quality / Lectures Data were stale for days).
-    Now: 30s to connect, up to 10 min to read, and up to 4 attempts with
-    backoff on timeouts, dropped/truncated responses and 5xx/429 errors.
-    """
+_FAILED_CARDS = set()
+
+
+def mb_post(card_url, retry_count=0, max_tries=4):
+    """Share one bounded retry budget per URL across this process."""
+    if card_url in _FAILED_CARDS:
+        raise RuntimeError(f"Card previously failed this run: {card_url}")
+    if card_url in _CARD_CACHE:
+        print(f"Cache hit: {card_url}")
+        return _CARD_CACHE[card_url]
+    try:
+        return _fetch(card_url, max_tries)
+    except Exception:
+        _FAILED_CARDS.add(card_url)
+        raise
+
+
+def _fetch(card_url, max_tries):
     retryable = (
         requests.exceptions.Timeout,
         requests.exceptions.ConnectionError,
@@ -79,11 +89,31 @@ def mb_post(card_url, retry_count=0, max_tries=4):
                 body = r.json()
                 if isinstance(body, dict) and (body.get("error") or body.get("status") == "failed"):
                     raise requests.exceptions.HTTPError(f"Metabase query error: {str(body.get('error'))[:300]}", response=r)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise requests.exceptions.ChunkedEncodingError(f"Invalid JSON from {card_url}") from exc
             print(f"   ✅ {card_url.split('/api/card/')[-1].split('/')[0]} fetched in {time.time() - t0:.0f}s")
+            if not isinstance(body, list) or not body:
+                raise ValueError(f"Unexpected or empty card response: {card_url}")
+            if any(not isinstance(row, dict) or not row for row in body):
+                raise ValueError(f"Malformed rows: {card_url}")
+            card = card_url.split("/api/card/")[-1].split("/")[0]
+            required = {
+                "8646": {"lecture_id", "lecture_date", "course_name", "program", "gem_status",
+                         "batch_strength", "live_attendees", "overall_viewers", "recorded_viewers"},
+                "6289": {"user_id", "gem_label"},
+                "6031": {"lecture_id", "lecture_date", "course_name", "module_name"},
+                "9192": {"lecture_id", "lecture_date"},
+            }.get(card, set())
+            if required and any(not required.issubset(row) for row in body):
+                raise ValueError(f"Missing required fields on {card}")
+            if card_url.split("/api/card/")[-1].split("/")[0] in {"8646", "6289"}:
+                _CARD_CACHE[card_url] = r
             return r
         except retryable + (requests.exceptions.HTTPError,) as e:
+            response = getattr(e, "response", None)
+            if response is not None and response.status_code not in (429, 500, 502, 503, 504):
+                raise
+            print(f"Failed {card_url} attempt {attempt} in {time.time()-t0:.2f}s: {e}")
             if attempt == max_tries:
                 print(f"❌ Request failed for {card_url} after {max_tries} attempts: {e}")
                 raise
@@ -98,60 +128,67 @@ def mb_post(card_url, retry_count=0, max_tries=4):
 RESET_NUMBER_FORMAT_TABS = {"Lecture_Quality"}
 
 
+def _publish(sheet, ws, df):
+    """Load into a temporary tab. Commit values and remove stale cells atomically."""
+    from uuid import uuid4
+    rows, cols = len(df) + 1, len(df.columns)
+    stage = sheet.add_worksheet(title="_load_" + uuid4().hex, rows=rows, cols=cols)
+    try:
+        sheet.batch_update({"requests": [{"updateSheetProperties": {
+            "properties": {"sheetId": stage.id, "hidden": True}, "fields": "hidden"}}]})
+        set_with_dataframe(stage, df, include_index=False, include_column_header=True)
+        if stage.row_values(1) != list(map(str, df.columns)):
+            raise ValueError(f"Staging header mismatch on {ws.title}")
+        ops = []
+        for dimension, needed, current in (("ROWS", rows, ws.row_count),
+                                           ("COLUMNS", cols, ws.col_count)):
+            if needed > current:
+                ops.append({"appendDimension": {"sheetId": ws.id, "dimension": dimension,
+                                                "length": needed - current}})
+        fields = "userEnteredValue"
+        if ws.title in RESET_NUMBER_FORMAT_TABS:
+            fields += ",userEnteredFormat.numberFormat"
+        ops.append({"repeatCell": {"range": {"sheetId": ws.id}, "cell": {}, "fields": fields}})
+        bounds = {"startRowIndex": 0, "startColumnIndex": 0,
+                  "endRowIndex": rows, "endColumnIndex": cols}
+        ops.append({"copyPaste": {"source": dict(bounds, sheetId=stage.id),
+                                  "destination": dict(bounds, sheetId=ws.id),
+                                  "pasteType": "PASTE_VALUES"}})
+        ops.append({"deleteSheet": {"sheetId": stage.id}})
+        sheet.batch_update({"requests": ops})
+    except Exception:
+        try:
+            sheet.del_worksheet(stage)
+        except Exception as cleanup:
+            print(f"Check temporary tab {stage.title}: {cleanup}")
+        raise
+    if ws.row_values(1) != list(map(str, df.columns)):
+        raise RuntimeError(f"Destination header mismatch on {ws.title}")
+
+
 def write_sheet(sheet_key, worksheet_name, df):
-    """
-    Write DataFrame to Google Sheet with retry logic and rate limit handling
-    """
+    if df is None or df.empty:
+        raise RuntimeError(f"Empty output for {worksheet_name}")
     df = add_gem_status(df, worksheet_name)
-    print(f"🔄 Updating sheet: {worksheet_name} ({len(df)} rows)")
-    
     for attempt in range(1, 6):
         try:
-            time.sleep(2)  # Rate limit protection
             sheet = gc.open_by_key(sheet_key)
-            ws = sheet.worksheet(worksheet_name)
-            ws.clear()
-            if worksheet_name in RESET_NUMBER_FORMAT_TABS:
-                # ws.clear() wipes values but keeps old number formats. On Lecture_Quality a
-                # stale "#,##0" format made a 4.53 rating show (and get read) as "5".
-                sheet.batch_update({"requests": [{"repeatCell": {
-                    "range": {"sheetId": ws.id},
-                    "cell": {"userEnteredFormat": {}},
-                    "fields": "userEnteredFormat.numberFormat"}}]})
-            set_with_dataframe(ws, df, include_index=False, include_column_header=True)
-            print(f"✅ Successfully updated: {worksheet_name}")
+            _publish(sheet, sheet.worksheet(worksheet_name), df)
+            print(f"Updated {worksheet_name}: {len(df)} rows, header verified")
             return
-        except gspread.exceptions.APIError as e:
-            if "RESOURCE_EXHAUSTED" in str(e) or "Quota exceeded" in str(e):
-                wait_time = 60 * attempt
-                print(f"⏳ Rate limit hit, waiting {wait_time} seconds...")
-                time.sleep(wait_time)
-            else:
-                print(f"[Sheets] Attempt {attempt} failed for {worksheet_name}: {e}")
-                if attempt < 5:
-                    time.sleep(20)
-                else:
-                    print(f"❌ All attempts failed for {worksheet_name}.")
-                    raise
-        except Exception as e:
-            print(f"[Sheets] Attempt {attempt} failed for {worksheet_name}: {e}")
-            if attempt < 5:
-                time.sleep(20)
-            else:
-                print(f"❌ All attempts failed for {worksheet_name}.")
+        except (gspread.exceptions.APIError, requests.exceptions.RequestException) as exc:
+            code = getattr(getattr(exc, "response", None), "status_code", None)
+            if attempt == 5 or code not in (None, 408, 429, 500, 502, 503, 504):
                 raise
+            print(f"Sheets retry {attempt} for {worksheet_name}: {exc}")
+            time.sleep((60 if code == 429 else 10) * attempt)
+
 
 def validate_response(response, card_id):
-    """Validate API response and return JSON data"""
-    try:
-        data = response.json()
-        if not data:
-            print(f"⚠️ Warning: Card {card_id} returned empty data")
-            return None
-        return data
-    except ValueError:
-        print(f"❌ Invalid JSON response from card {card_id}")
-        return None
+    data = response.json()
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"Invalid card {card_id}")
+    return data
 
 
 def move_segment_cols_to_end(df):
@@ -187,9 +224,12 @@ def get_gem_map():
                     g = g.sort_values(sort_col, ascending=False)   # latest AU wins
                 g = g.drop_duplicates('user_id')
                 _GEM_MAP = dict(zip(g['user_id'], g['gem_label']))
+        if not _GEM_MAP:
+            raise RuntimeError("No tagged students returned")
         print(f"🏷️  GEM map loaded: {len(_GEM_MAP)} tagged students")
     except Exception as e:
-        print(f"⚠️ Could not load GEM map from card 6289: {e} — GEM Status will be 'Not tagged'")
+        _GEM_MAP = None
+        raise RuntimeError("GEM mapping unavailable; preserving existing sheet") from e
     return _GEM_MAP
 
 
@@ -324,7 +364,7 @@ def run_nps():
         data = validate_response(r, '9452')
         if not data:
             print("⚠️ Card 9452 returned NO data — skipping write. Check the card in Metabase.")
-            return
+            raise RuntimeError("Missing upstream data")
         
         df = pd.DataFrame(data)
         print(f"📊 Fetched {len(df)} NPS records")
@@ -415,8 +455,7 @@ def run_projects_view():
         data3 = validate_response(r3, '6289')
         
         if not data1 or not data2 or not data3:
-            print("⚠️ One or more API responses are empty")
-            return
+            raise RuntimeError("One or more API responses are empty")
 
         df1 = pd.DataFrame(data1)
         df2 = pd.DataFrame(data2)
@@ -432,7 +471,7 @@ def run_projects_view():
         screened_df_1 = pd.merge(screened_df, df3, on='user_id')
         screened_df_1['au_batch_name'] = apply_month_replacements(screened_df_1['au_batch_name'])
 
-        write_sheet(SHEET_PROJECTS_MAIN, "Projects_view", screened_df_1)
+        projects_view = screened_df_1.copy()
 
         screened_df = concatenated_df[concatenated_df['User ID'].isin(df3['user_id'])]
         screened_df = screened_df.rename(columns={'User ID': 'user_id'})
@@ -465,6 +504,7 @@ def run_projects_view():
         
         concatenated_df['re_evaluation_flag'] = concatenated_df.apply(get_re_evaluation_flag, axis=1)
 
+        write_sheet(SHEET_PROJECTS_MAIN, "Projects_view", projects_view)
         write_sheet(SHEET_PROJECTS_MAIN, "Projects-1", concatenated_df)
         
     except Exception as e:
@@ -485,8 +525,7 @@ def run_lectures():
         data2 = validate_response(r2, '8646')
         
         if not data1 or not data2:
-            print("⚠️ One or more API responses are empty")
-            return
+            raise RuntimeError("One or more API responses are empty")
 
         df  = pd.DataFrame(data1)
         df1 = pd.DataFrame(data2)
@@ -523,7 +562,7 @@ def run_assignment_questions_bucket():
         r = mb_post('https://metabase-lierhfgoeiwhr.newtonschool.co/api/card/7939/query/json')
         data = validate_response(r, '7939')
         if not data:
-            return
+            raise RuntimeError("Missing upstream data")
         
         df = pd.DataFrame(data)
         print(f"📊 Fetched {len(df)} records")
@@ -553,8 +592,7 @@ def run_projects_raw():
         data3 = validate_response(r3, '6289')
         
         if not data1 or not data2 or not data3:
-            print("⚠️ One or more API responses are empty")
-            return
+            raise RuntimeError("One or more API responses are empty")
 
         df1 = pd.DataFrame(data1)
         df2 = pd.DataFrame(data2)
@@ -590,8 +628,7 @@ def run_project_evaluations():
         data2 = validate_response(r2, '6579')
         
         if not data1 or not data2:
-            print("⚠️ One or more API responses are empty")
-            return
+            raise RuntimeError("One or more API responses are empty")
 
         df1 = pd.DataFrame(data1)
         df2 = pd.DataFrame(data2)
@@ -633,8 +670,7 @@ def run_lecture_quality():
         data3 = validate_response(r3, '9166')
         
         if not data1 or not data2 or not data3:
-            print("⚠️ One or more API responses are empty")
-            return
+            raise RuntimeError("One or more API responses are empty")
 
         df1 = pd.DataFrame(data1)
         df2 = pd.DataFrame(data2)
@@ -643,18 +679,15 @@ def run_lecture_quality():
         
         # Validate merge keys
         if 'lecture_id' not in df1.columns or 'lecture_id' not in df2.columns:
-            print("❌ Missing 'lecture_id' column for merge")
-            return
+            raise RuntimeError("❌ Missing 'lecture_id' column for merge")
         if 'lecture_date' not in df1.columns or 'lecture_date' not in df2.columns:
-            print("❌ Missing 'lecture_date' column for merge")
-            return
+            raise RuntimeError("❌ Missing 'lecture_date' column for merge")
 
         df3 = pd.merge(df1, df2, on=['lecture_id', 'lecture_date'], how='inner')
         print(f"📊 After first merge: {len(df3)}")
         
         if df3.empty:
-            print("⚠️ No matching records after merge")
-            return
+            raise RuntimeError("⚠️ No matching records after merge")
         
         df4 = df3.rename(columns={'course_name': 'Batch', 'lecture_date': 'date'})
 
@@ -680,7 +713,7 @@ def run_lecture_subjective_feedback():
         r = mb_post('https://metabase-lierhfgoeiwhr.newtonschool.co/api/card/5037/query/json')
         data = validate_response(r, '5037')
         if not data:
-            return
+            raise RuntimeError("Missing upstream data")
         
         df = pd.DataFrame(data)
         print(f"📊 Fetched {len(df)} records")
@@ -700,7 +733,7 @@ def run_mentor_sessions():
         r = mb_post('https://metabase-lierhfgoeiwhr.newtonschool.co/api/card/6161/query/json')
         data = validate_response(r, '6161')
         if not data:
-            return
+            raise RuntimeError("Missing upstream data")
         
         df = pd.DataFrame(data)
         print(f"📊 Fetched {len(df)} records")
@@ -722,7 +755,7 @@ def run_mentor_group_sessions():
         r = mb_post('https://metabase-lierhfgoeiwhr.newtonschool.co/api/card/6184/query/json')
         data = validate_response(r, '6184')
         if not data:
-            return
+            raise RuntimeError("Missing upstream data")
         
         df = pd.DataFrame(data)
         print(f"📊 Fetched {len(df)} records")
@@ -748,8 +781,7 @@ def run_mentor_slots_and_batch():
         data6 = validate_response(r6, '7941')
         
         if not data3 or not data6:
-            print("⚠️ One or more API responses are empty")
-            return
+            raise RuntimeError("One or more API responses are empty")
         
         df3 = pd.DataFrame(data3)
         df6 = pd.DataFrame(data6)
@@ -757,10 +789,10 @@ def run_mentor_slots_and_batch():
         print(f"📊 df3: {len(df3)}, df6: {len(df6)}")
         
         df3['date'] = pd.to_datetime(df3['date'])
-        write_sheet(SHEET_MENTOR, "Mentor_slots", df3)
 
         df5 = pd.merge(df6, df3, on=['mentor_id', 'mentor_name'], how='left')
         df5 = df5.fillna(0)
+        write_sheet(SHEET_MENTOR, "Mentor_slots", df3)
         write_sheet(SHEET_MENTOR, "Mentor-Batch", df5)
         
     except Exception as e:
@@ -776,7 +808,7 @@ def run_mentor_csat():
         r = mb_post('https://metabase-lierhfgoeiwhr.newtonschool.co/api/card/6167/query/json')
         data = validate_response(r, '6167')
         if not data:
-            return
+            raise RuntimeError("Missing upstream data")
         
         df = pd.DataFrame(data)
         print(f"📊 Fetched {len(df)} records")
@@ -793,13 +825,12 @@ def run_mentor_csat():
 def run_mcq_assessments():
     print("\n📌 Running: MCQ Assessments")
     if not SHEET_MCQ or not MCQ_TAB:
-        print("   ⏭️ SHEET_MCQ / MCQ_TAB not set — skipping")
-        return
+        raise RuntimeError("Missing SHEET_MCQ or MCQ_TAB")
     try:
         r = mb_post('https://metabase-lierhfgoeiwhr.newtonschool.co/api/card/6230/query/json')
         data = validate_response(r, '6230')
         if not data:
-            return
+            raise RuntimeError("Missing upstream data")
         df = pd.DataFrame(data)
         print(f"📊 Fetched {len(df)} records")
         # same field names the Looker source already uses
@@ -864,5 +895,6 @@ if __name__ == "__main__":
     
     if failed_tasks:
         print("\n⚠️  Pipeline completed with errors")
+        raise SystemExit(1)
     else:
         print("\n🎯 Data Pipeline Automation completed successfully!")
