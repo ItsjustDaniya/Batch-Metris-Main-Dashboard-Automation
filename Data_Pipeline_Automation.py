@@ -137,20 +137,7 @@ def _publish(sheet, ws, df):
     try:
         sheet.batch_update({"requests": [{"updateSheetProperties": {
             "properties": {"sheetId": stage.id, "hidden": True}, "fields": "hidden"}}]})
-        if ws.title == MCQ_TAB:
-            chunk_rows = 5000
-            for start in range(0, len(df), chunk_rows):
-                end = min(start + chunk_rows, len(df))
-                set_with_dataframe(
-                    stage, df.iloc[start:end], row=start + (2 if start else 1),
-                    include_index=False, include_column_header=(start == 0),
-                )
-                if end == len(df) or end % 50000 == 0:
-                    print(f"Staged {end}/{len(df)} rows for {ws.title}")
-                if end < len(df):
-                    time.sleep(1.1)
-        else:
-            set_with_dataframe(stage, df, include_index=False, include_column_header=True)
+        set_with_dataframe(stage, df, include_index=False, include_column_header=True)
         if stage.row_values(1) != list(map(str, df.columns)):
             raise ValueError(f"Staging header mismatch on {ws.title}")
         ops = []
@@ -180,10 +167,58 @@ def _publish(sheet, ws, df):
         raise RuntimeError(f"Destination header mismatch on {ws.title}")
 
 
+def _publish_mcq(sheet, ws, df):
+    """Refresh the existing tab in batches without allocating a second grid."""
+    rows, cols = len(df) + 1, len(df.columns)
+    grid_rows, grid_cols = max(rows, ws.row_count), max(cols, ws.col_count)
+    if (grid_rows, grid_cols) != (ws.row_count, ws.col_count):
+        ws.resize(rows=grid_rows, cols=grid_cols)
+
+    chunk_rows = 5000
+    for start in range(0, len(df), chunk_rows):
+        end = min(start + chunk_rows, len(df))
+        for attempt in range(3):
+            try:
+                set_with_dataframe(
+                    ws, df.iloc[start:end], row=1 if start == 0 else start + 2,
+                    include_index=False, include_column_header=start == 0,
+                    allow_formulas=False,
+                )
+                break
+            except (gspread.exceptions.APIError, requests.exceptions.RequestException) as exc:
+                code = getattr(getattr(exc, "response", None), "status_code", None)
+                if attempt == 2 or code not in (None, 408, 429, 500, 502, 503, 504):
+                    raise
+                print(f"Retrying Assessments rows {start + 1}–{end}: {exc}")
+                time.sleep(60 if code == 429 else 10 * (attempt + 1))
+        if end == len(df) or end % 50000 == 0:
+            print(f"Wrote {end}/{len(df)} rows for {ws.title}")
+        if end < len(df):
+            time.sleep(1.1)
+
+    if ws.row_values(1)[:cols] != list(map(str, df.columns)):
+        raise RuntimeError(f"Destination header mismatch on {ws.title}")
+    # Clear the old tail only after every replacement batch has succeeded.
+    stale = []
+    if rows < grid_rows:
+        stale.append({"startRowIndex": rows, "endRowIndex": grid_rows})
+    if cols < grid_cols:
+        stale.append({"endRowIndex": rows, "startColumnIndex": cols, "endColumnIndex": grid_cols})
+    if stale:
+        sheet.batch_update({"requests": [{"repeatCell": {
+            "range": dict(bounds, sheetId=ws.id), "cell": {}, "fields": "userEnteredValue",
+        }} for bounds in stale]})
+
+
 def write_sheet(sheet_key, worksheet_name, df):
     if df is None or df.empty:
         raise RuntimeError(f"Empty output for {worksheet_name}")
     df = add_gem_status(df, worksheet_name)
+    if sheet_key == SHEET_MCQ and worksheet_name == MCQ_TAB:
+        sheet = gc.open_by_key(sheet_key)
+        _publish_mcq(sheet, sheet.worksheet(worksheet_name), df)
+        print(f"Updated {worksheet_name}: {len(df)} rows, header verified")
+        return
     for attempt in range(1, 6):
         try:
             sheet = gc.open_by_key(sheet_key)
