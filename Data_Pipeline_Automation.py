@@ -132,6 +132,13 @@ RESET_NUMBER_FORMAT_TABS = {"Lecture_Quality"}
 def _publish(sheet, ws, df):
     """Load into a temporary tab. Commit values and remove stale cells atomically."""
     from uuid import uuid4
+    if ws.title in {'Projects-1', 'Projects_view', 'Projects', 'Project_evaluations'}:
+        # Keep existing Looker fields in position. Append only newly verified fields.
+        previous = ws.row_values(1)
+        if not df.columns.is_unique or len(previous) != len(set(previous)):
+            raise ValueError(f'Duplicate column names on {ws.title}')
+        ordered = [c for c in previous if c in df.columns]
+        df = df[ordered + [c for c in df.columns if c not in ordered]]
     rows, cols = len(df) + 1, len(df.columns)
     stage = sheet.add_worksheet(title="_load_" + uuid4().hex, rows=rows, cols=cols)
     try:
@@ -155,6 +162,14 @@ def _publish(sheet, ws, df):
         ops.append({"copyPaste": {"source": dict(bounds, sheetId=stage.id),
                                   "destination": dict(bounds, sheetId=ws.id),
                                   "pasteType": "PASTE_VALUES"}})
+        if ws.title in {'Projects-1', 'Projects_view', 'Projects', 'Project_evaluations'}:
+            for col, field in enumerate(df.columns):
+                if field not in {'project_release_date', 'project_deadline_date', 'Submission Time 1', 'latest_feedback_month_year'}:
+                    continue
+                pattern = 'mmmm yyyy' if field == 'latest_feedback_month_year' else 'yyyy-mm-dd'
+                ops.append({'repeatCell': {'range': dict(bounds, sheetId=ws.id, startRowIndex=1, startColumnIndex=col, endColumnIndex=col+1),
+                    'cell': {'userEnteredFormat': {'numberFormat': {'type': 'DATE', 'pattern': pattern}}},
+                    'fields': 'userEnteredFormat.numberFormat'}})
         ops.append({"deleteSheet": {"sheetId": stage.id}})
         sheet.batch_update({"requests": ops})
     except Exception:
@@ -489,6 +504,21 @@ def run_nps():
         raise
 
 # -------------------- SECTION 2: PROJECTS VIEW --------------------
+def project_export(fixed, random, labels):
+    data = pd.concat([fixed, random], ignore_index=True).rename(columns={'User ID': 'user_id'})
+    key = ['user_id', 'course_id', 'project_assignment_id']
+    if data[key].isna().any().any() or data.duplicated(key).any():
+        raise ValueError('Invalid or duplicate project keys. Check the Metabase source before publishing.')
+    au = pd.DataFrame(labels)[['user_id', 'au_cum_id', 'label', 'gem_label']]
+    data = data.merge(au, on=['user_id', 'au_cum_id'], how='left', validate='many_to_one')
+    data.rename(columns={'mapped_au_batch': 'au_batch_name', 'mapped_au_start': 'au_start_date',
+                         'gem_label': 'GEM Status'}, inplace=True)
+    data['GEM Status'] = data['GEM Status'].fillna('Not tagged')
+    data['project_key'] = data[key].astype('int64').astype(str).agg(':'.join, axis=1)
+    print(f'Validated {len(data)} unique student-course-assignment records')
+    return data
+
+
 def run_projects_view():
     print("\n📌 Running: Projects View")
     
@@ -508,23 +538,9 @@ def run_projects_view():
 
         df1 = pd.DataFrame(data1)
         df2 = pd.DataFrame(data2)
-        df3 = pd.DataFrame(data3)[['user_id', 'au_batch_name', 'label','au_start_date']]
-        
-        print(f"📊 df1: {len(df1)}, df2: {len(df2)}, df3: {len(df3)}")
-
-        concatenated_df = pd.concat([df1, df2], axis=0, ignore_index=True)
-        concatenated_df = concatenated_df.drop(concatenated_df.index[0]).reset_index(drop=True)
-
-        screened_df = concatenated_df[concatenated_df['User ID'].isin(df3['user_id'])]
-        screened_df = screened_df.rename(columns={'User ID': 'user_id'})
-        screened_df_1 = pd.merge(screened_df, df3, on='user_id')
-        screened_df_1['au_batch_name'] = apply_month_replacements(screened_df_1['au_batch_name'])
-
-        projects_view = screened_df_1.copy()
-
-        screened_df = concatenated_df[concatenated_df['User ID'].isin(df3['user_id'])]
-        screened_df = screened_df.rename(columns={'User ID': 'user_id'})
-        concatenated_df = pd.merge(screened_df, df3, on='user_id')
+        concatenated_df = project_export(df1, df2, data3)
+        projects_view = concatenated_df.copy()
+        projects_view['au_batch_name'] = apply_month_replacements(projects_view['au_batch_name'])
 
         # Also update Projects-1 (full concatenated with datetime cols)
         
@@ -538,20 +554,14 @@ def run_projects_view():
         # concatenated_df['latest_feedback_given_time'] = pd.to_datetime(concatenated_df['latest_feedback_given_time'], utc=True).dt.tz_convert('Asia/Kolkata')
         # concatenated_df['project_deadline_date'] = pd.to_datetime(concatenated_df['project_deadline_date'], utc=True).dt.tz_convert('Asia/Kolkata')
 
-        def get_re_evaluation_flag(row):
-            submission_time = row['Submission Time']
-            latest_feedback = row['latest_feedback_given_time']
-            submission_status = row['Submission Status']
-            marks_obtained = row['marks_obtained']
-        
-            if pd.notna(submission_time) and pd.notna(latest_feedback) and submission_time > latest_feedback:
-                return 1
-            elif pd.notna(submission_time) and pd.isna(latest_feedback) and submission_status == 'Submitted' and marks_obtained == 0:
-                return 2
-            else:
-                return 0
-        
-        concatenated_df['re_evaluation_flag'] = concatenated_df.apply(get_re_evaluation_flag, axis=1)
+        pending = concatenated_df['Submission Status'].eq('Submitted') & concatenated_df['Evaluation Status'].eq('Not Evaluated')
+        attempts = pd.to_numeric(concatenated_df['number_of_submissions'], errors='raise')
+        if concatenated_df.loc[pending & attempts.le(1), 'marks_obtained'].notna().any():
+            raise ValueError('Pending first attempt has a score')
+        concatenated_df['re_evaluation_flag'] = 0
+        concatenated_df.loc[pending & attempts.gt(1), 're_evaluation_flag'] = 1
+        concatenated_df.loc[pending & attempts.eq(1), 're_evaluation_flag'] = 2
+        print('Pending first / repeat:', int((pending & attempts.eq(1)).sum()), int((pending & attempts.gt(1)).sum()))
 
         write_sheet(SHEET_PROJECTS_MAIN, "Projects_view", projects_view)
         write_sheet(SHEET_PROJECTS_MAIN, "Projects-1", concatenated_df)
@@ -645,14 +655,7 @@ def run_projects_raw():
 
         df1 = pd.DataFrame(data1)
         df2 = pd.DataFrame(data2)
-        df3 = pd.DataFrame(data3)[['user_id', 'au_batch_name', 'label']]
-        
-        print(f"📊 df1: {len(df1)}, df2: {len(df2)}, df3: {len(df3)}")
-
-        concatenated_df = pd.concat([df1, df2], axis=0, ignore_index=True)
-        concatenated_df = concatenated_df.rename(columns={'User ID': 'user_id'})
-
-        screened_df_1 = pd.merge(concatenated_df, df3, on='user_id', how='left')
+        screened_df_1 = project_export(df1, df2, data3)
         screened_df_1['Submission Time'] = pd.to_datetime(screened_df_1['Submission Time'])
         screened_df_1['latest_feedback_given_time'] = pd.to_datetime(screened_df_1['latest_feedback_given_time'])
         screened_df_1['project_deadline_date'] = pd.to_datetime(screened_df_1['project_deadline_date'])
@@ -689,12 +692,13 @@ def run_project_evaluations():
         df['Submission Time'] = pd.to_datetime(df['Submission Time'])
         df['feedback_given_time'] = pd.to_datetime(df['feedback_given_time'])
 
-        filtered_df = df[~(
-            (df['feedback_given_time'].isnull() | (df['feedback_given_time'] == '')) &
-            (df['Evaluation Status'] == 'Evaluated')
-        )]
-        filtered_df = filtered_df.drop_duplicates(subset='submission_id')
-        filtered_df = filtered_df.rename(columns={'User ID': 'user_id'})
+        if df['submission_id'].isna().any() or df['submission_id'].duplicated().any():
+            raise ValueError('Invalid or duplicate submission ID in source. Retaining prior export.')
+        evaluated = df['Evaluation Status'].eq('Evaluated')
+        if (evaluated != df['feedback_given_time'].notna()).any() or df.loc[~evaluated, 'marks_submission_level'].notna().any():
+            raise ValueError('Evaluation status differs from completed feedback')
+        filtered_df = df.rename(columns={'User ID': 'user_id'})
+        print('Evaluated / pending:', int(evaluated.sum()), int((~evaluated).sum()))
 
         write_sheet(SHEET_EVALUATIONS, "Project_evaluations", filtered_df)
         
