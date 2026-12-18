@@ -519,6 +519,26 @@ def project_export(fixed, random, labels):
     return data
 
 
+def projects_since_2025(frame: pd.DataFrame) -> pd.DataFrame:
+    """Filter only the Projects-1 export by Looker Studio's submission date."""
+    field = 'Submission Time 1' if 'Submission Time 1' in frame.columns else 'Submission Time'
+    # Compare calendar years without converting midnight dates to a different zone.
+    dates = frame[field].astype('string').str.strip()
+    years = dates.str.extract(r'^(\d{4})(?=[-/])', expand=False)
+    years = years.fillna(dates.str.extract(
+        r'^\d{1,2}[-/ ](?:\d{1,2}|[A-Za-z]+)[-/ ](\d{4})\b', expand=False
+    ))
+    missing = dates.isna() | dates.str.lower().isin(['', 'null', 'none', 'nat', 'nan', '<na>'])
+    if (years.isna() & ~missing).any():
+        raise ValueError(f"Unrecognized {field} format. Projects-1 left unchanged.")
+    keep = pd.to_numeric(years, errors='coerce').ge(2025).fillna(False)
+    result = frame.loc[keep].copy()
+    if result.empty:
+        raise ValueError("No submissions since 2025. Projects-1 left unchanged.")
+    print(f"Projects-1: keeping {len(result)} of {len(frame)} rows by {field}")
+    return result.reset_index(drop=True)
+
+
 def run_projects_view():
     print("\n📌 Running: Projects View")
     
@@ -564,7 +584,7 @@ def run_projects_view():
         print('Pending first / repeat:', int((pending & attempts.eq(1)).sum()), int((pending & attempts.gt(1)).sum()))
 
         write_sheet(SHEET_PROJECTS_MAIN, "Projects_view", projects_view)
-        write_sheet(SHEET_PROJECTS_MAIN, "Projects-1", concatenated_df)
+        write_sheet(SHEET_PROJECTS_MAIN, "Projects-1", projects_since_2025(concatenated_df))
         
     except Exception as e:
         print(f"❌ Error in run_projects_view: {e}")
@@ -951,3 +971,4 @@ if __name__ == "__main__":
         raise SystemExit(1)
     else:
         print("\n🎯 Data Pipeline Automation completed successfully!")
+
