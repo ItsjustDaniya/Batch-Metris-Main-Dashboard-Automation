@@ -520,24 +520,76 @@ def project_export(fixed, random, labels):
 
 
 def projects_since_2025(frame: pd.DataFrame) -> pd.DataFrame:
-    """Filter only the Projects-1 export by Looker Studio's submission date."""
-    field = 'Submission Time 1' if 'Submission Time 1' in frame.columns else 'Submission Time'
-    # Compare calendar years without converting midnight dates to a different zone.
-    dates = frame[field].astype('string').str.strip()
-    years = dates.str.extract(r'^(\d{4})(?=[-/])', expand=False)
-    years = years.fillna(dates.str.extract(
-        r'^\d{1,2}[-/ ](?:\d{1,2}|[A-Za-z]+)[-/ ](\d{4})\b', expand=False
-    ))
-    missing = dates.isna() | dates.str.lower().isin(['', 'null', 'none', 'nat', 'nan', '<na>'])
-    if (years.isna() & ~missing).any():
-        raise ValueError(f"Unrecognized {field} format. Projects-1 left unchanged.")
-    keep = pd.to_numeric(years, errors='coerce').ge(2025).fillna(False)
+    """Keep only Projects-1 records belonging to 2025+ student cohorts.
+
+    au_start_date is the mapped student AU (intake) start date, NOT the
+    submission date. If it is unavailable, use the explicitly stated year in
+    au_batch_name. Never infer student eligibility from a project timestamp.
+    An explicitly pre-2025 AU or displayed module batch is also excluded,
+    including cohorts spanning 2024 and 2025.
+    """
+    min_year = 2025
+    if not {'au_start_date', 'au_batch_name'}.intersection(frame.columns):
+        raise ValueError("Missing student AU cohort fields. Projects-1 left unchanged.")
+
+    full_year = re.compile(r'(?<!\d)(?:19|20)\d{2}(?!\d)')
+    month = (
+        r'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|'
+        r'jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|'
+        r'oct(?:ober)?|nov(?:ember)?|dec(?:ember)?'
+    )
+    short_year = re.compile(
+        rf"(?<![a-z])(?:{month})[\s.'’/_–—-]+(?:[ab][\s.'’/_–—-]+)?(\d{{2}})(?!\d)",
+        re.IGNORECASE,
+    )
+
+    def cohort_label_year(value):
+        if pd.isna(value):
+            return None
+        name = str(value).strip()
+        years = [int(y) for y in full_year.findall(name)]
+        years.extend(2000 + int(y) for y in short_year.findall(name))
+        return min(years) if years else None
+
+    def cohort_date_year(value):
+        if pd.isna(value):
+            return None
+        # Parse scalar values without UTC conversion: retain the calendar year
+        # in the AU start date rather than shifting midnight across a year boundary.
+        date = pd.to_datetime(str(value).strip(), errors='coerce')
+        return int(date.year) if pd.notna(date) else None
+
+    def year_column(field, parser):
+        if field not in frame.columns:
+            return pd.Series(pd.NA, index=frame.index, dtype='Int64')
+        # Parse distinct values once, then map back to all rows.
+        values = frame[field]
+        lookup = {value: parser(value) for value in values.dropna().unique()}
+        return pd.to_numeric(values.map(lookup), errors='coerce').astype('Int64')
+
+    au_start_year = year_column('au_start_date', cohort_date_year)
+    au_name_year = year_column('au_batch_name', cohort_label_year)
+    module_batch_year = year_column('Batch', cohort_label_year)
+
+    # AU start date is authoritative; explicit AU name is a fallback only.
+    intake_year = au_start_year.fillna(au_name_year)
+    # Fail closed for unidentified original cohorts. An explicit older year
+    # in either batch label vetoes inclusion, even with a newer intake date.
+    keep = (
+        intake_year.ge(min_year).fillna(False)
+        & (au_name_year.isna() | au_name_year.ge(min_year))
+        & (module_batch_year.isna() | module_batch_year.ge(min_year))
+    )
     result = frame.loc[keep].copy()
     if result.empty:
-        raise ValueError("No submissions since 2025. Projects-1 left unchanged.")
-    print(f"Projects-1: keeping {len(result)} of {len(frame)} rows by {field}")
-    return result.reset_index(drop=True)
+        raise ValueError("No verified 2025+ student cohorts. Projects-1 left unchanged.")
 
+    print(
+        f"Projects-1: keeping {len(result):,} of {len(frame):,} rows by student cohort; "
+        f"excluded {int((~keep).sum()):,} rows "
+        f"({int(intake_year.isna().sum()):,} with unknown intake year)"
+    )
+    return result.reset_index(drop=True)
 
 def run_projects_view():
     print("\n📌 Running: Projects View")
