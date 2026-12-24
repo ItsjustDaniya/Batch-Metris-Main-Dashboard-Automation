@@ -643,8 +643,108 @@ def run_projects_view():
         traceback.print_exc()
         raise
 
+# Verified completed lectures (24-Dec-2026), not future schedule assumptions.
+PHOENIX_BATCH = 'Spreadsheet - Phoenix Module'
+DEC_B_BATCH = 'DS Spreadsheets - December 2026 - B'
+LECTURE_CANARIES = {
+    DEC_B_BATCH: {79622},
+    PHOENIX_BATCH: {40893, 40895, 40896, 40897, 40898, 40899, 40900, 40901, 40902, 40903},
+}
+LECTURE_MODULES = {DEC_B_BATCH: 'DS 02 Spreadsheets', PHOENIX_BATCH: PHOENIX_BATCH}
+_LECTURE_ATTENDANCE_FRAME = None
+
+
+def _lecture_ids(frame, batch, batch_col='course_name'):
+    values = frame.loc[frame[batch_col].eq(batch), 'lecture_id']
+    return set(pd.to_numeric(values, errors='coerce').dropna().astype('int64'))
+
+
+def _fresh_batch_rows(card_id, batch, source_columns):
+    """Use Metabase's ignore_cache option only on a small, explicitly filtered result.
+    Keep the full unfiltered export endpoint to avoid the regular query row limit.
+    """
+    base = f'https://metabase-lierhfgoeiwhr.newtonschool.co/api/card/{card_id}'
+    meta = requests.get(base, headers=METABASE_HEADERS, timeout=(15, 60))
+    meta.raise_for_status()
+    card = meta.json()
+    tag_target = ['dimension', ['template-tag', 'Batch']]
+    parameter = next((p for p in card.get('parameters', []) if p.get('target') == tag_target), None)
+    if parameter is None:
+        query = card.get('dataset_query', {})
+        native = query.get('native', {})
+        tags = native.get('template-tags', {}) if isinstance(native, dict) else {}
+        if not tags:
+            stages = query.get('stages', [])
+            tags = stages[-1].get('template-tags', {}) if stages else {}
+        tag = tags.get('Batch', {})
+        if tag.get('type') != 'dimension' or not tag.get('widget-type'):
+            raise RuntimeError(f'Cannot verify Batch field filter for card {card_id}')
+        parameter = {'type': tag['widget-type'], 'target': tag_target}
+        if tag.get('id'):
+            parameter['id'] = tag['id']
+    p = {k: parameter[k] for k in ('id', 'type', 'target') if k in parameter}
+    p['value'] = [batch]
+    result = requests.post(
+        base + '/query', headers=METABASE_HEADERS, timeout=(15, 300),
+        json={'ignore_cache': True, 'parameters': [p]},
+    )
+    result.raise_for_status()
+    payload = result.json()
+    if payload.get('status') != 'completed':
+        raise RuntimeError(f'Fresh batch query did not complete for card {card_id}: {batch}')
+    data = payload.get('data', {})
+    columns = [column.get('name') for column in data.get('cols', [])]
+    rows = data.get('rows', [])
+    if not rows or len(columns) != len(set(columns)) or not set(source_columns).issubset(columns):
+        raise RuntimeError(f'Empty or incompatible fresh batch result for card {card_id}: {batch}')
+    fresh = pd.DataFrame(rows, columns=columns).reindex(columns=source_columns)
+    if not fresh['course_name'].eq(batch).all():
+        raise RuntimeError(f'Fresh query returned unexpected cohorts for card {card_id}: {batch}')
+    # Result API can return an ISO timestamp for DATE; export uses YYYY-MM-DD.
+    fresh['lecture_date'] = pd.to_datetime(fresh['lecture_date'], errors='raise').dt.strftime('%Y-%m-%d')
+    fresh['lecture_id'] = pd.to_numeric(fresh['lecture_id'], errors='raise').astype('int64')
+    return fresh
+
+
+def ensure_lecture_coverage(frame, card_id):
+    """Detect missing canaries; repair a stale export with a scoped fresh query."""
+    for batch, expected in LECTURE_CANARIES.items():
+        present = _lecture_ids(frame, batch)
+        missing = expected - present
+        if missing:
+            print(f'⚠️ Card {card_id}: {batch} missing verified lecture IDs {sorted(missing)}; fetching fresh batch')
+            fresh = _fresh_batch_rows(card_id, batch, list(frame.columns))
+            fresh_ids = _lecture_ids(fresh, batch)
+            # Never replace a batch with a limited, partial or inconsistent result.
+            if not (expected | present).issubset(fresh_ids):
+                raise RuntimeError(f'Fresh query still incomplete for card {card_id}: {batch}; preserving existing sheet')
+            frame = pd.concat([frame.loc[~frame['course_name'].eq(batch)], fresh], ignore_index=True)
+        cohort = frame.loc[frame['course_name'].eq(batch)]
+        latest = pd.to_datetime(cohort['lecture_date'], errors='coerce').max()
+        print(f'✅ Card {card_id}: {batch}, {len(_lecture_ids(frame, batch))} lectures, latest {latest}')
+    return frame
+
+
+def assert_report_coverage(frame, batch_col='course_name', module_col='module_name'):
+    for batch, expected in LECTURE_CANARIES.items():
+        cohort = frame.loc[frame[batch_col].eq(batch) & frame[module_col].eq(LECTURE_MODULES[batch])]
+        missing = expected - _lecture_ids(cohort, batch, batch_col)
+        if missing:
+            raise RuntimeError(f'Output missing verified lectures {sorted(missing)} for {batch}; preserving existing sheet')
+        print(f'✅ Output coverage: {batch}, {len(_lecture_ids(cohort, batch, batch_col))} lectures')
+
+
+def merge_lecture_quality(attendance, ratings):
+    """Only the two affected cohorts retain attendance rows without a rating."""
+    special = attendance['course_name'].isin(LECTURE_CANARIES)
+    regular = attendance.loc[~special].merge(ratings, on=['lecture_id', 'lecture_date'], how='inner')
+    targeted = attendance.loc[special].merge(ratings, on=['lecture_id', 'lecture_date'], how='left')
+    return pd.concat([regular, targeted], ignore_index=True)
+
+
 # -------------------- SECTION 3: LECTURES DATA --------------------
 def run_lectures():
+    global _LECTURE_ATTENDANCE_FRAME
     print("\n📌 Running: Lectures Data")
     
     try:
@@ -658,15 +758,23 @@ def run_lectures():
         if not data1 or not data2:
             raise RuntimeError("One or more API responses are empty")
 
-        df  = pd.DataFrame(data1)
-        df1 = pd.DataFrame(data2)
-        
-        print(f"📊 df: {len(df)}, df1: {len(df1)}")
+        df = ensure_lecture_coverage(pd.DataFrame(data1), '6031')
+        df1 = ensure_lecture_coverage(pd.DataFrame(data2), '8646')
+        _LECTURE_ATTENDANCE_FRAME = df1.copy()
 
-        df2 = pd.merge(df, df1, on=['lecture_id', 'lecture_date', 'course_name'], how='inner')
+        print(f"📊 df: {len(df)}, df1: {len(df1)}")
+        keys = ['lecture_id', 'lecture_date', 'course_name']
+        unmatched = df1[keys].drop_duplicates().merge(df[keys].drop_duplicates(), on=keys, how='left', indicator=True)
+        absent = unmatched.loc[unmatched['_merge'].eq('left_only')]
+        print(f"📊 Attendance lectures without calendar match: {len(absent)}; latest {absent['lecture_date'].max() if len(absent) else 'none'}")
+        df2 = pd.merge(df, df1, on=keys, how='inner')
         print(f"📊 After merge: {len(df2)}")
-        
-        df2 = df2.fillna(0)
+        assert_report_coverage(df2)
+
+        # Missing historical instructor/feedback metrics are blank, not zero scores.
+        # All other batches retain their established fill behavior.
+        phoenix = df2['course_name'].eq(PHOENIX_BATCH)
+        df2 = pd.concat([df2.loc[~phoenix].fillna(0), df2.loc[phoenix]], axis=0).sort_index()
         df2 = df2.dropna(subset=['module_name'])
 
         phase_2_modules = ['DS 05 Python', 'DS 06 EDA 1', 'DS 07 EDA 2']
@@ -797,7 +905,8 @@ def run_lecture_quality():
         if not data1 or not data2 or not data3:
             raise RuntimeError("One or more API responses are empty")
 
-        df1 = pd.DataFrame(data1)
+        df1 = (_LECTURE_ATTENDANCE_FRAME.copy() if _LECTURE_ATTENDANCE_FRAME is not None
+               else ensure_lecture_coverage(pd.DataFrame(data1), '8646'))
         df2 = pd.DataFrame(data2)
         
         print(f"📊 df1: {len(df1)}, df2: {len(df2)}")
@@ -808,7 +917,7 @@ def run_lecture_quality():
         if 'lecture_date' not in df1.columns or 'lecture_date' not in df2.columns:
             raise RuntimeError("❌ Missing 'lecture_date' column for merge")
 
-        df3 = pd.merge(df1, df2, on=['lecture_id', 'lecture_date'], how='inner')
+        df3 = merge_lecture_quality(df1, df2)
         print(f"📊 After first merge: {len(df3)}")
         
         if df3.empty:
@@ -820,6 +929,16 @@ def run_lecture_quality():
         df_in_class = df_in_class.rename(columns={'batch_name': 'Batch', 'release_date': 'date'})
 
         df5 = pd.merge(df4, df_in_class, on=['Batch', 'date'], how='left')
+        # Identity is verified even when no instructor-rating or release row exists.
+        for batch, module in LECTURE_MODULES.items():
+            mask = df5['Batch'].eq(batch)
+            if batch == PHOENIX_BATCH:
+                df5.loc[mask, 'module_name'] = module
+            else:
+                df5.loc[mask & (df5['module_name'].isna() | df5['module_name'].eq('')), 'module_name'] = module
+            if 'batch_name' in df5.columns:
+                df5.loc[mask & df5['batch_name'].isna(), 'batch_name'] = batch
+        assert_report_coverage(df5, batch_col='Batch')
         print(f"📊 Final shape: {len(df5)}")
         
         df5 = move_segment_cols_to_end(df5)
